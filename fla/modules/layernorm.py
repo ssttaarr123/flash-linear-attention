@@ -811,6 +811,18 @@ def layer_norm(
     residual_in_fp32: bool = False,
     is_rms_norm: bool = False,
 ):
+    if x.device.type == "npu":
+        x_in = x if residual is None else (x + residual).to(x.dtype)
+        res_out = x_in.to(torch.float32) if residual is None and residual_in_fp32 else x_in
+        y = F.layer_norm(
+            x_in.to(weight.dtype),
+            x_in.shape[-1:],
+            weight=weight,
+            bias=bias,
+            eps=eps,
+        ).to(x.dtype)
+        return y if not prenorm else (y, res_out)
+
     return LayerNormFunction.apply(
         x,
         weight,
@@ -834,6 +846,21 @@ def group_norm(
     is_rms_norm: bool = False,
     num_groups: int = 1,
 ):
+    if x.device.type == "npu":
+        x_in = x if residual is None else (x + residual).to(x.dtype)
+        res_out = x_in.to(torch.float32) if residual is None and residual_in_fp32 else x_in
+        x_g = rearrange(x_in, "... (g d) -> ... g d", g=num_groups)
+        w_g = rearrange(weight, "... (g d) -> ... g d", g=num_groups)
+        b_g = rearrange(bias, "... (g d) -> ... g d", g=num_groups) if bias is not None else None
+        if not is_rms_norm:
+            x_g = x_g - x_g.mean(dim=-1, keepdim=True)
+        rstd = 1 / torch.sqrt(x_g.square().mean(dim=-1, keepdim=True) + eps)
+        y_g = x_g * rstd * w_g
+        if b_g is not None:
+            y_g = y_g + b_g
+        y = rearrange(y_g, "... g d -> ... (g d)").to(x.dtype)
+        return y if not prenorm else (y, res_out)
+
     return LayerNormFunction.apply(
         x,
         weight,
@@ -856,6 +883,14 @@ def rms_norm(
     prenorm: bool = False,
     residual_in_fp32: bool = False,
 ):
+    if x.device.type == "npu":
+        x_in = x if residual is None else (x + residual).to(x.dtype)
+        res_out = x_in.to(torch.float32) if residual is None and residual_in_fp32 else x_in
+        rstd = 1 / torch.sqrt(x_in.square().mean(dim=-1, keepdim=True) + eps)
+        y = (x_in * rstd * weight) + bias if bias is not None else (x_in * rstd * weight)
+        y = y.to(x.dtype)
+        return y if not prenorm else (y, res_out)
+
     return LayerNormFunction.apply(
         x,
         weight,
@@ -881,6 +916,47 @@ def layer_norm_linear(
     is_rms_norm: bool = False,
     num_groups: int = 1,
 ):
+    if x.device.type == "npu":
+        if num_groups == 1:
+            if is_rms_norm:
+                norm_out = rms_norm(
+                    x=x,
+                    weight=norm_weight,
+                    bias=norm_bias,
+                    residual=residual,
+                    eps=eps,
+                    prenorm=prenorm,
+                    residual_in_fp32=residual_in_fp32,
+                )
+            else:
+                norm_out = layer_norm(
+                    x=x,
+                    weight=norm_weight,
+                    bias=norm_bias,
+                    residual=residual,
+                    eps=eps,
+                    prenorm=prenorm,
+                    residual_in_fp32=residual_in_fp32,
+                    is_rms_norm=False,
+                )
+        else:
+            norm_out = group_norm(
+                x=x,
+                weight=norm_weight,
+                bias=norm_bias,
+                residual=residual,
+                eps=eps,
+                prenorm=prenorm,
+                residual_in_fp32=residual_in_fp32,
+                is_rms_norm=is_rms_norm,
+                num_groups=num_groups,
+            )
+        if prenorm:
+            norm_x, res_out = norm_out
+            out = F.linear(norm_x, linear_weight, linear_bias)
+            return out, res_out
+        return F.linear(norm_out, linear_weight, linear_bias)
+
     return LayerNormLinearFunction.apply(
         x,
         norm_weight,
