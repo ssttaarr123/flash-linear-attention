@@ -104,12 +104,16 @@ def chunk_scaled_dot_kkt_fwd(
     Returns:
         beta * K * K^T of shape `[B, T, H, BT]` where `BT` is the chunk size.
     """
-    if k.device.type == "npu" and g is not None:
+    if k.device.type == "npu":
         from fla.ops.common.chunk_scaled_dot_kkt_npu import chunk_scaled_dot_kkt_fwd as npu_chunk_scaled_dot_kkt_fwd
 
+        g_npu = g
+        if g_npu is None:
+            # DeltaNet path has no gate; use zero log-gate so exp(g_i - g_j) == 1.
+            g_npu = k.new_zeros((k.shape[0], k.shape[1], k.shape[2]), dtype=torch.float32)
         return npu_chunk_scaled_dot_kkt_fwd(
             k=k,
-            g=g,
+            g=g_npu,
             beta=beta,
             cu_seqlens=cu_seqlens,
             chunk_size=chunk_size,

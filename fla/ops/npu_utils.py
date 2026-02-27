@@ -74,7 +74,9 @@ def prepare_chunk_indices(
     cu_seqlens: torch.LongTensor,
     chunk_size: int
 ) -> torch.LongTensor:
-    indices = torch.cat([torch.arange(n) for n in triton.cdiv(prepare_lens(cu_seqlens), chunk_size).tolist()])
+    # Build chunk indices on CPU to avoid tiny index kernels on the NPU stream.
+    split_sizes = triton.cdiv(prepare_lens(cu_seqlens).to("cpu"), chunk_size).tolist()
+    indices = torch.cat([torch.arange(int(n)) for n in split_sizes])
     return torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1).to(cu_seqlens)
 
 
@@ -221,7 +223,8 @@ def prepare_chunk_offsets(
     cu_seqlens: torch.LongTensor,
     chunk_size: int
 ) -> torch.LongTensor:
-    return torch.cat([cu_seqlens.new_tensor([0]), triton.cdiv(prepare_lens(cu_seqlens), chunk_size)]).cumsum(-1)
+    split_sizes = triton.cdiv(prepare_lens(cu_seqlens).to("cpu"), chunk_size).to(cu_seqlens)
+    return torch.cat([cu_seqlens.new_tensor([0]), split_sizes]).cumsum(-1)
 
 
 if os.environ.get('FLA_USE_FAST_OPS', '0') == '1':
@@ -269,14 +272,6 @@ def check_shared_mem(arch: str = "none", tensor_idx: int = 0) -> bool:
         return max_shared_memory >= Backend.get_shared_memory(arch)
     except Exception:
         return False
-
-
-@tensor_cache
-def prepare_chunk_offsets(
-    cu_seqlens: torch.LongTensor,
-    chunk_size: int
-) -> torch.LongTensor:
-    return torch.cat([cu_seqlens.new_tensor([0]), triton.cdiv(prepare_lens(cu_seqlens), chunk_size)]).cumsum(-1)
 
 
 def get_autotune_config(
