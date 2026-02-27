@@ -1,6 +1,8 @@
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -8,6 +10,53 @@ import triton.language as tl
 from fla.ops.utils import prepare_chunk_indices
 from fla.ops.utils.op import exp
 from fla.utils import autotune_cache_kwargs
+
+
+def _chunk_scaled_dot_kkt_fwd_torch(
+    k: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.LongTensor | None,
+    chunk_size: int,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    B, T, H, _ = k.shape
+    A = torch.zeros(B, T, H, chunk_size, device=k.device, dtype=output_dtype)
+
+    if cu_seqlens is not None:
+        # Variable-length mode in FLA expects flattened input with B=1.
+        if B != 1:
+            raise RuntimeError(f"Varlen fallback expects B=1, got B={B}")
+        seq_ranges = [
+            (int(cu_seqlens[i].item()), int(cu_seqlens[i + 1].item()))
+            for i in range(cu_seqlens.numel() - 1)
+        ]
+    else:
+        seq_ranges = [(0, T)]
+
+    for b in range(B):
+        for bos, eos in seq_ranges:
+            t = bos
+            while t < eos:
+                end = min(t + chunk_size, eos)
+                L = end - t
+                kc = k[b:b + 1, t:end].permute(0, 2, 1, 3)  # [1, H, L, K]
+                dots = torch.matmul(kc, kc.transpose(-1, -2))  # [1, H, L, L]
+
+                gc = g[b:b + 1, t:end].permute(0, 2, 1)  # [1, H, L]
+                dots = dots * torch.exp(gc.unsqueeze(-1) - gc.unsqueeze(-2))
+
+                bb = beta[b:b + 1, t:end].permute(0, 2, 1)  # [1, H, L]
+                dots = dots * bb.unsqueeze(-1)
+
+                mask = torch.tril(
+                    torch.ones(L, L, device=k.device, dtype=torch.bool),
+                    diagonal=-1,
+                )
+                dots = dots.masked_fill(~mask, 0)
+                A[b:b + 1, t:end, :, :L] = dots.permute(0, 2, 1, 3).to(output_dtype)
+                t += chunk_size
+    return A
 
 
 @triton.heuristics({
@@ -105,12 +154,25 @@ def chunk_scaled_dot_kkt_fwd(
         beta * K * K^T of shape `[B, T, H, BT]` where `BT` is the chunk size.
     """
     if k.device.type == "npu":
-        from fla.ops.common.chunk_scaled_dot_kkt_npu import chunk_scaled_dot_kkt_fwd as npu_chunk_scaled_dot_kkt_fwd
-
         g_npu = g
         if g_npu is None:
             # DeltaNet path has no gate; use zero log-gate so exp(g_i - g_j) == 1.
             g_npu = k.new_zeros((k.shape[0], k.shape[1], k.shape[2]), dtype=torch.float32)
+
+        # Default to stable torch implementation on Ascend to avoid vector-core OOB.
+        # Set FLA_NPU_USE_TRITON_CHUNK_KKT=1 to explicitly enable Triton NPU kernel.
+        use_triton_npu = os.environ.get("FLA_NPU_USE_TRITON_CHUNK_KKT", "0") == "1"
+        if (not use_triton_npu) or (cu_seqlens is not None):
+            return _chunk_scaled_dot_kkt_fwd_torch(
+                k=k,
+                g=g_npu,
+                beta=beta,
+                cu_seqlens=cu_seqlens,
+                chunk_size=chunk_size,
+                output_dtype=output_dtype,
+            )
+
+        from fla.ops.common.chunk_scaled_dot_kkt_npu import chunk_scaled_dot_kkt_fwd as npu_chunk_scaled_dot_kkt_fwd
         return npu_chunk_scaled_dot_kkt_fwd(
             k=k,
             g=g_npu,
