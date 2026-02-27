@@ -1,5 +1,6 @@
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
+import os
 import warnings
 
 import torch
@@ -7,6 +8,7 @@ import torch
 from fla.modules.l2norm import l2norm_bwd, l2norm_fwd
 from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
 from fla.ops.common.chunk_o import chunk_bwd_dqkwg, chunk_bwd_dv_local, chunk_fwd_o
+from fla.ops.delta_rule.naive import delta_rule_recurrence
 from fla.ops.delta_rule.wy_fast import prepare_wy_repr_bwd, prepare_wy_repr_fwd, recompute_w_u_fwd
 from fla.utils import autocast_custom_bwd, autocast_custom_fwd, input_guard
 
@@ -191,6 +193,73 @@ class ChunkDeltaRuleFunction(torch.autograd.Function):
         return dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype), db.to(beta.dtype), None, dh0, None, None, None, None, None
 
 
+def _chunk_delta_rule_npu_safe(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    initial_state: torch.Tensor | None,
+    output_final_state: bool,
+    cu_seqlens: torch.LongTensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    # Pure PyTorch autograd fallback for NPU stability.
+    # Shapes:
+    # q/k: [B, T, H, K], v: [B, T, H, V], beta: [B, T, H]
+    B, T, H, K = q.shape
+    V = v.shape[-1]
+    base_scale = K ** -0.5
+    q_scaled = q if scale == base_scale else (q * (scale / base_scale))
+
+    q_h = q_scaled.transpose(1, 2).contiguous()  # [B, H, T, K]
+    k_h = k.transpose(1, 2).contiguous()         # [B, H, T, K]
+    v_h = v.transpose(1, 2).contiguous()         # [B, H, T, V]
+    beta_h = beta.transpose(1, 2).contiguous()   # [B, H, T]
+
+    if cu_seqlens is None:
+        o_h, final_state = delta_rule_recurrence(
+            q=q_h,
+            k=k_h,
+            v=v_h,
+            beta=beta_h,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+        )
+        return o_h.transpose(1, 2).contiguous(), final_state
+
+    if B != 1:
+        raise ValueError(
+            f"The batch size is expected to be 1 rather than {B} when using `cu_seqlens`."
+        )
+
+    cu_cpu = cu_seqlens.to("cpu")
+    n_seq = cu_cpu.numel() - 1
+    o_h = torch.zeros_like(v_h)
+    final_state = (
+        q.new_zeros((n_seq, H, K, V), dtype=torch.float32)
+        if output_final_state else None
+    )
+
+    for i in range(n_seq):
+        bos = int(cu_cpu[i].item())
+        eos = int(cu_cpu[i + 1].item())
+        if eos <= bos:
+            continue
+        init_i = initial_state[i:i + 1] if initial_state is not None else None
+        o_i, ht_i = delta_rule_recurrence(
+            q=q_h[:, :, bos:eos, :],
+            k=k_h[:, :, bos:eos, :],
+            v=v_h[:, :, bos:eos, :],
+            beta=beta_h[:, :, bos:eos],
+            initial_state=init_i,
+            output_final_state=output_final_state,
+        )
+        o_h[:, :, bos:eos, :] = o_i
+        if output_final_state and ht_i is not None:
+            final_state[i].copy_(ht_i[0])
+    return o_h.transpose(1, 2).contiguous(), final_state
+
+
 @torch.compiler.disable
 def chunk_delta_rule(
     q: torch.Tensor,
@@ -295,6 +364,18 @@ def chunk_delta_rule(
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
             )
     scale = k.shape[-1] ** -0.5 if scale is None else scale
+    # Use safe PyTorch recurrence on NPU by default; enable optimized kernels explicitly.
+    if q.device.type == "npu" and os.environ.get("FLA_NPU_USE_FAST_DELTA", "0") != "1":
+        return _chunk_delta_rule_npu_safe(
+            q=q,
+            k=k,
+            v=v,
+            beta=beta,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+        )
     o, final_state = ChunkDeltaRuleFunction.apply(
         q,
         k,
