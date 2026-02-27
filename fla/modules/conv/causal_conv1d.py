@@ -3,9 +3,92 @@
 """Main interface for causal 1D convolution operations."""
 
 import torch
+import torch.nn.functional as F
 
 from fla.ops.cp import FLACPContext
 from fla.utils import input_guard
+
+
+def _causal_conv1d_torch_single(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    residual: torch.Tensor | None,
+    activation: str | None,
+) -> torch.Tensor:
+    # x: [B, T, D], weight: [D, W]
+    B, T, D = x.shape
+    W = weight.shape[1]
+    x_t = x.transpose(1, 2).contiguous()
+    y = F.conv1d(
+        x_t,
+        weight.unsqueeze(1).contiguous(),
+        bias=bias,
+        stride=1,
+        padding=W - 1,
+        groups=D,
+    )[..., :T]
+    y = y.transpose(1, 2).contiguous()
+    if residual is not None:
+        y = y + residual
+    if activation in ("silu", "swish"):
+        y = F.silu(y)
+    return y
+
+
+def _causal_conv1d_torch_fallback(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    residual: torch.Tensor | None,
+    output_final_state: bool,
+    activation: str | None,
+    cu_seqlens: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    B, T, D = x.shape
+    W = weight.shape[1]
+    y = torch.empty_like(x)
+
+    if cu_seqlens is None:
+        y = _causal_conv1d_torch_single(x, weight, bias, residual, activation)
+        final_state = None
+        if output_final_state:
+            final_state = x.new_zeros(B, D, W)
+            x_t = x.transpose(1, 2).contiguous()
+            if T >= W:
+                final_state.copy_(x_t[..., T - W:T])
+            elif T > 0:
+                final_state[..., W - T:].copy_(x_t)
+        return y, final_state
+
+    if B != 1:
+        raise ValueError(f"Expected B=1 for varlen causal conv fallback, got B={B}")
+
+    cu_cpu = cu_seqlens.to("cpu")
+    n_seq = cu_cpu.numel() - 1
+    final_state = x.new_zeros(n_seq, D, W) if output_final_state else None
+    for i in range(n_seq):
+        bos = int(cu_cpu[i].item())
+        eos = int(cu_cpu[i + 1].item())
+        if eos <= bos:
+            continue
+        x_i = x[:, bos:eos, :]
+        r_i = residual[:, bos:eos, :] if residual is not None else None
+        y[:, bos:eos, :] = _causal_conv1d_torch_single(
+            x=x_i,
+            weight=weight,
+            bias=bias,
+            residual=r_i,
+            activation=activation,
+        )
+        if output_final_state:
+            x_i_t = x_i.transpose(1, 2).contiguous()
+            L = eos - bos
+            if L >= W:
+                final_state[i].copy_(x_i_t[0, :, L - W:L])
+            else:
+                final_state[i, :, W - L:].copy_(x_i_t[0])
+    return y, final_state
 
 
 @input_guard(no_guard_contiguous=["x"])
@@ -64,6 +147,17 @@ def causal_conv1d(
     from fla.modules.conv.cp import causal_conv1d_cp
     from fla.modules.conv.cuda import causal_conv1d_cuda, fast_causal_conv1d_fn
     from fla.modules.conv.triton import CausalConv1dFunction
+
+    if x.device.type == "npu":
+        return _causal_conv1d_torch_fallback(
+            x=x,
+            weight=weight,
+            bias=bias,
+            residual=residual,
+            output_final_state=output_final_state,
+            activation=activation,
+            cu_seqlens=cu_seqlens,
+        )
 
     if cp_context is not None:
         assert initial_state is None, "Initial state is not supported for CP"

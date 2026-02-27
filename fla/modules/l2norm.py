@@ -136,6 +136,13 @@ def l2norm_fwd(
 ):
     x_shape_og = x.shape
     x = x.view(-1, x.shape[-1])
+    if x.device.type == "npu":
+        out_dtype = x.dtype if output_dtype is None else output_dtype
+        x_fp32 = x.to(torch.float32)
+        rstd = torch.rsqrt(torch.sum(x_fp32 * x_fp32, dim=-1) + eps)
+        y = (x_fp32 * rstd[:, None]).to(out_dtype)
+        return y.view(x_shape_og), rstd.view(x_shape_og[:-1]).to(torch.float32)
+
     # allocate output
     if output_dtype is None:
         y = torch.empty_like(x)
@@ -190,6 +197,13 @@ def l2norm_bwd(
     y_shape_og = y.shape
     y = y.view(-1, dy.shape[-1])
     dy = dy.view(-1, dy.shape[-1])
+    if y.device.type == "npu":
+        y_fp32 = y.to(torch.float32)
+        dy_fp32 = dy.to(torch.float32)
+        rstd_fp32 = rstd.view(-1, 1).to(torch.float32)
+        dx = dy_fp32 * rstd_fp32 - torch.sum(dy_fp32 * y_fp32, dim=-1, keepdim=True) * y_fp32 * rstd_fp32
+        return dx.to(dy.dtype).view(y_shape_og)
+
     assert dy.shape == y.shape
     # allocate output
     dx = torch.empty_like(y)

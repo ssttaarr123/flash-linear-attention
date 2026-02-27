@@ -233,6 +233,12 @@ class DeltaNet(nn.Module):
         if self.qk_norm == 'sum':
             q = sum_norm(q).to(q)
             k = sum_norm(k).to(k)
+        use_qk_l2norm_in_kernel = (self.qk_norm == 'l2')
+        if use_qk_l2norm_in_kernel and q.device.type == "npu":
+            # Keep l2 normalization in eager graph on NPU for stability.
+            q = F.normalize(q.to(torch.float32), p=2, dim=-1, eps=1e-6).to(q.dtype)
+            k = F.normalize(k.to(torch.float32), p=2, dim=-1, eps=1e-6).to(k.dtype)
+            use_qk_l2norm_in_kernel = False
 
         if self.use_beta:
             beta = self.b_proj(hidden_states).sigmoid()
@@ -252,7 +258,7 @@ class DeltaNet(nn.Module):
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
                 cu_seqlens=cu_seqlens,
-                use_qk_l2norm_in_kernel=(self.qk_norm == 'l2'),
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             )
         elif mode == 'chunk':
             o, recurrent_state = chunk_delta_rule(
@@ -263,7 +269,7 @@ class DeltaNet(nn.Module):
                 initial_state=recurrent_state,
                 output_final_state=use_cache,
                 cu_seqlens=cu_seqlens,
-                use_qk_l2norm_in_kernel=(self.qk_norm == 'l2'),
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             )
         else:
             raise NotImplementedError(f"Not supported mode `{mode}`.")
