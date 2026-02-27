@@ -19,21 +19,26 @@ def _causal_conv1d_torch_single(
     # x: [B, T, D], weight: [D, W]
     B, T, D = x.shape
     W = weight.shape[1]
-    x_t = x.transpose(1, 2).contiguous()
-    y = F.conv1d(
-        x_t,
-        weight.unsqueeze(1).contiguous(),
-        bias=bias,
-        stride=1,
-        padding=W - 1,
-        groups=D,
-    )[..., :T]
-    y = y.transpose(1, 2).contiguous()
+    out_dtype = x.dtype
+
+    # Avoid conv1d op on NPU fallback path; compute causal depthwise conv by shifts.
+    x_work = x.to(torch.float32)
+    w_work = weight.to(torch.float32)
+    y = x_work.new_zeros(B, T, D)
+    for j in range(W):
+        lag = W - 1 - j
+        wj = w_work[:, j].view(1, 1, D)
+        if lag == 0:
+            y += x_work * wj
+        else:
+            y[:, lag:, :] += x_work[:, :T - lag, :] * wj
+    if bias is not None:
+        y = y + bias.to(y.dtype).view(1, 1, D)
     if residual is not None:
-        y = y + residual
+        y = y + residual.to(y.dtype)
     if activation in ("silu", "swish"):
         y = F.silu(y)
-    return y
+    return y.to(out_dtype)
 
 
 def _causal_conv1d_torch_fallback(
