@@ -439,6 +439,19 @@ def chunk_local_cumsum(
 ) -> torch.Tensor:
     if cu_seqlens is not None:
         assert g.shape[0] == 1, "Only batch size 1 is supported when cu_seqlens are provided"
+    if g.device.type == "npu" and len(g.shape) == 3 and not head_first:
+        from fla.ops.utils.cumsum_npu import chunk_local_cumsum as npu_chunk_local_cumsum
+
+        return npu_chunk_local_cumsum(
+            g=g,
+            chunk_size=chunk_size,
+            reverse=reverse,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            head_first=head_first,
+            output_dtype=output_dtype,
+        )
+
     if len(g.shape) == 3:
         return chunk_local_cumsum_scalar(
             g=g,

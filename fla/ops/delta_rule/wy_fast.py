@@ -211,6 +211,18 @@ def recompute_w_u_fwd(
     A: torch.Tensor,
     cu_seqlens: torch.LongTensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if k.device.type == "npu":
+        from fla.ops.gated_delta_rule.wy_fast_npu import recompute_w_u_fwd as npu_recompute_w_u_fwd
+
+        return npu_recompute_w_u_fwd(
+            k=k,
+            v=v,
+            beta=beta,
+            A=A,
+            g=None,
+            cu_seqlens=cu_seqlens,
+        )
+
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = 64
     CONST_TILING = 64 if check_shared_mem() else 32
@@ -251,6 +263,23 @@ def prepare_wy_repr_bwd(
     du: torch.Tensor,
     cu_seqlens: torch.LongTensor | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if k.device.type == "npu":
+        from fla.ops.gated_delta_rule.wy_fast_npu import prepare_wy_repr_bwd as npu_prepare_wy_repr_bwd
+
+        g_dummy = beta.new_zeros(beta.shape, dtype=torch.float32)
+        dk, dv, dbeta, _ = npu_prepare_wy_repr_bwd(
+            k=k,
+            v=v,
+            g=g_dummy,
+            beta=beta,
+            A=A,
+            dw=dw,
+            du=du,
+            cu_seqlens=cu_seqlens,
+            chunk_size=A.shape[-1],
+        )
+        return dk, dv, dbeta
+
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = A.shape[-1]
     CONST_TILING = 64 if check_shared_mem() else 32

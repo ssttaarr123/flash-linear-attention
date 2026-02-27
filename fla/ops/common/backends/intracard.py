@@ -47,6 +47,9 @@ class IntraCardCPBackend(BaseBackend):
         use_exp2: bool = False,
     ) -> tuple[bool, str | None]:
         """Check if intracard CP should handle this call."""
+        if k.device.type == "npu":
+            return False, "NPU uses dedicated kernel path"
+
         # Only in inference mode
         if not torch.is_inference_mode_enabled():
             return False, "Not in inference mode"

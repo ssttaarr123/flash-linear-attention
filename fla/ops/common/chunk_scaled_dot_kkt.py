@@ -104,6 +104,18 @@ def chunk_scaled_dot_kkt_fwd(
     Returns:
         beta * K * K^T of shape `[B, T, H, BT]` where `BT` is the chunk size.
     """
+    if k.device.type == "npu" and g is not None:
+        from fla.ops.common.chunk_scaled_dot_kkt_npu import chunk_scaled_dot_kkt_fwd as npu_chunk_scaled_dot_kkt_fwd
+
+        return npu_chunk_scaled_dot_kkt_fwd(
+            k=k,
+            g=g,
+            beta=beta,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+            output_dtype=output_dtype,
+        )
+
     B, T, H, K = k.shape
     BT = chunk_size
     chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None

@@ -363,6 +363,15 @@ def solve_tril(
     Returns:
         (I + A)^-1 with the same shape as A
     """
+    if A.device.type == "npu":
+        from fla.ops.utils.solve_tril_npu import solve_tril as npu_solve_tril
+
+        return npu_solve_tril(
+            A=A,
+            cu_seqlens=cu_seqlens,
+            output_dtype=output_dtype,
+        )
+
     assert A.shape[-1] in [16, 32, 64]
     output_dtype = A.dtype if output_dtype is None else output_dtype
 

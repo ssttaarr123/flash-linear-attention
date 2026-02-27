@@ -247,6 +247,18 @@ def recompute_w_u_fwd(
     g: torch.Tensor | None = None,
     cu_seqlens: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if k.device.type == "npu":
+        from fla.ops.gated_delta_rule.wy_fast_npu import recompute_w_u_fwd as npu_recompute_w_u_fwd
+
+        return npu_recompute_w_u_fwd(
+            k=k,
+            v=v,
+            beta=beta,
+            A=A,
+            g=g,
+            cu_seqlens=cu_seqlens,
+        )
+
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = A.shape[-1]
     BK = 64
@@ -288,6 +300,21 @@ def prepare_wy_repr_bwd(
     g: torch.Tensor = None,
     cu_seqlens: torch.LongTensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if k.device.type == "npu":
+        from fla.ops.gated_delta_rule.wy_fast_npu import prepare_wy_repr_bwd as npu_prepare_wy_repr_bwd
+
+        return npu_prepare_wy_repr_bwd(
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            A=A,
+            dw=dw,
+            du=du,
+            cu_seqlens=cu_seqlens,
+            chunk_size=A.shape[-1],
+        )
+
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = 64
     chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None

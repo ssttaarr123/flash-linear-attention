@@ -481,6 +481,25 @@ def chunk_gated_delta_rule_fwd_h(
     chunk_indices: torch.LongTensor | None = None,
     use_exp2: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    if k.device.type == "npu" and (not use_exp2) and chunk_indices is None and cu_seqlens_cpu is None:
+        from fla.ops.common.chunk_delta_h_npu import chunk_gated_delta_rule_fwd_h as npu_chunk_gated_delta_rule_fwd_h
+
+        g_npu = g
+        if g_npu is None:
+            g_npu = k.new_zeros((k.shape[0], k.shape[1], k.shape[2]), dtype=torch.float32)
+        return npu_chunk_gated_delta_rule_fwd_h(
+            k=k,
+            w=w,
+            u=u,
+            g=g_npu,
+            gk=gk,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            chunk_size=chunk_size,
+            save_new_value=save_new_value,
+            cu_seqlens=cu_seqlens,
+        )
+
     B, T, H, K, V = *k.shape, u.shape[-1]
     BT = chunk_size
 
@@ -538,6 +557,27 @@ def chunk_gated_delta_rule_bwd_dhu(
     chunk_indices: torch.LongTensor | None = None,
     use_exp2: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if q.device.type == "npu" and (not use_exp2) and chunk_indices is None:
+        from fla.ops.common.chunk_delta_h_npu import chunk_gated_delta_rule_bwd_dhu as npu_chunk_gated_delta_rule_bwd_dhu
+
+        g_npu = g
+        if g_npu is None:
+            g_npu = q.new_zeros((q.shape[0], q.shape[1], q.shape[2]), dtype=torch.float32)
+        return npu_chunk_gated_delta_rule_bwd_dhu(
+            q=q,
+            k=k,
+            w=w,
+            do=do,
+            dv=dv,
+            g=g_npu,
+            gk=gk,
+            h0=h0,
+            dht=dht,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+        )
+
     B, T, H, K, V = *q.shape, do.shape[-1]
     # N: the actual number of sequences in the batch with either equal or variable lengths
     BT = 64

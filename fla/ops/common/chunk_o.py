@@ -495,6 +495,24 @@ def chunk_fwd_o(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
 ) -> torch.Tensor:
+    if q.device.type == "npu":
+        from fla.ops.common.chunk_o_npu import chunk_fwd_o as npu_chunk_fwd_o
+
+        g_npu = g
+        if g_npu is None:
+            g_npu = q.new_zeros((q.shape[0], q.shape[1], q.shape[2]), dtype=torch.float32)
+        return npu_chunk_fwd_o(
+            q=q,
+            k=k,
+            v=v,
+            h=h,
+            g=g_npu,
+            g_gamma=g_gamma,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+        )
+
     B, T, H, K, V = *q.shape, v.shape[-1]
     BT = chunk_size
     chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
@@ -588,6 +606,23 @@ def chunk_bwd_dv_local(
     chunk_size: int = 64,
     chunk_indices: torch.LongTensor | None = None,
 ) -> torch.Tensor:
+    if q.device.type == "npu" and A is None and chunk_indices is None:
+        from fla.ops.common.chunk_o_npu import chunk_bwd_dv_local as npu_chunk_bwd_dv_local
+
+        g_npu = g
+        if g_npu is None:
+            g_npu = q.new_zeros((q.shape[0], q.shape[1], q.shape[2]), dtype=torch.float32)
+        return npu_chunk_bwd_dv_local(
+            q=q,
+            k=k,
+            do=do,
+            g=g_npu,
+            g_gamma=g_gamma,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+        )
+
     B, T, H, K, V = *k.shape, do.shape[-1]
     BT = chunk_size
     if chunk_indices is None and cu_seqlens is not None:
@@ -642,6 +677,27 @@ def chunk_bwd_dqkwg(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if q.device.type == "npu":
+        from fla.ops.common.chunk_o_npu import chunk_bwd_dqkwg as npu_chunk_bwd_dqkwg
+
+        g_npu = g
+        if g_npu is None:
+            g_npu = q.new_zeros((q.shape[0], q.shape[1], q.shape[2]), dtype=torch.float32)
+        return npu_chunk_bwd_dqkwg(
+            q=q,
+            k=k,
+            v=v,
+            do=do,
+            h=h,
+            dh=dh,
+            w=w,
+            g=g_npu,
+            g_gamma=g_gamma,
+            dv=dv,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+        )
 
     B, T, H, K, V = *k.shape, v.shape[-1]
     BT = chunk_size
