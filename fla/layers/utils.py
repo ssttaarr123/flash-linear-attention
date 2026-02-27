@@ -89,9 +89,18 @@ def get_unpad_data(
         max_seqlen_in_batch (`int`):
             Maximum sequence length in batch.
     """
+    if attention_mask.device.type == "npu":
+        # Avoid aclnnNonzero instability on NPU by preparing ragged metadata on CPU.
+        attention_mask_cpu = attention_mask.to("cpu")
+        lens = prepare_lens_from_mask(attention_mask_cpu)
+        indices = torch.nonzero(attention_mask_cpu.flatten(), as_tuple=False).flatten()
+        max_seqlen_in_batch = int(lens.max().item())
+        cu_seqlens = prepare_cu_seqlens_from_mask(attention_mask_cpu)
+        return indices.to(attention_mask.device), cu_seqlens.to(attention_mask.device), max_seqlen_in_batch
+
     lens = prepare_lens_from_mask(attention_mask)
     indices = torch.nonzero(attention_mask.flatten(), as_tuple=False).flatten()
-    max_seqlen_in_batch = lens.max().item()
+    max_seqlen_in_batch = int(lens.max().item())
     cu_seqlens = prepare_cu_seqlens_from_mask(attention_mask)
     return indices, cu_seqlens, max_seqlen_in_batch
 
